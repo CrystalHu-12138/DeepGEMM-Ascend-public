@@ -46,26 +46,33 @@ struct MMAConfig {
 constexpr PipeEvent<PIPE_MTE1, PIPE_M> kL0Full{0};
 constexpr PipeEvent<PIPE_M, PIPE_MTE1> kL0Empty{0};
 
-// AIC layout (KiB); shared and routed B occupy the same L1 region
-// Memory  Region       Offset  Stages x size
-// L1      A                 0      3 x 64
-//         routed B        192      3 x 64
-//         shared B        192      3 x 64
-//         A SF            384      4 x 16
-//         B SF            448      4 x 16
-// L0A     A                 0      2 x 32
-// L0B     B                 0      2 x 32
-// L0C     FP32 accum        0      2 x 64 (M128), 1 x 256 (M256)
+// Shared and routed weights use the same L1B ring. Every A/B stage
+// has its own event. Scales keep full-height rows for skewed routing.
+//                         A            B           SF       total (KiB)
+// default               3 x 64       3 x 64      4 x 32       512
+// short, capacity <=16  6 x 16       6 x 64      2 x 16       512
+// short, capacity >16   5 x 16       5 x 64      3 x 32       496
+// The existing JIT selects interleaved NZ for low-latency launches with at most 32 local tokens.
+template <const auto& W, bool LL, bool InterleaveNZ>
+struct WeightPlan {
+    static constexpr auto& c = W.config;
+    static constexpr bool compact = LL && InterleaveNZ && !c.native_a4 && c.num_ranks == 8 &&
+        c.num_experts == 48 && c.num_shared_experts == 1 && c.num_topk == 6 && c.hidden == 5120 &&
+        c.intermediate_hidden == 2304 && c.shared_intermediate_hidden == c.intermediate_hidden;
+    static constexpr uint32_t rows = compact ? 64 : BLOCK_M;
+    static constexpr uint32_t stages = compact ? (c.num_max_tokens_per_rank <= 16 ? 6 : 5) : 3;
+    static constexpr uint32_t sf_stages = compact ? 8 - stages : 4;
+    static constexpr uint32_t sf_pairs = stages == 6 ? 16 : 32;
+    static constexpr uint32_t shared_n = c.get_num_shared_linear1_n_blocks() / kNumLocalityDomains;
+    static_assert(stages + sf_stages <= 8 && stages * rows >= BLOCK_M);
+    static_assert(!compact || (shared_n < kNumAICoresPerDomain && shared_n >= c.num_ranks &&
+                  shared_n >= c.num_experts / c.num_ranks && stages * BLOCK_K <= c.hidden));
+};
 
-// Shared B uses A's ready/free credits on the same pipes.
-constexpr uint32_t kNumL1AStages = 3, kNumL1BStages = kNumL1AStages, kNumSFStages = 4;
-constexpr PipeEvent<PIPE_MTE2, PIPE_MTE1> kL1AFull{0}, kSFFull{kNumL1AStages};
-constexpr PipeEvent<PIPE_MTE1, PIPE_MTE2> kL1AEmpty{0}, kSFEmpty{kNumL1AStages};
-static_assert(kNumL1AStages + kNumSFStages <= 8);
 #if DEEP_GEMM_NATIVE_A4
 // AIV0 metadata: V -> S completion, then S -> AIC S flag 2
 #else
-// AIC/AIV0 L1B: MTE3 -> MTE1 full, MTE1 -> MTE3 empty, flags 0–2
+// AIC/AIV0 L1B: MTE3 -> MTE1 full, MTE1 -> MTE3 empty, one flag per stage
 constexpr IntraBlockEvent<0> kL1BFull{0}, kL1BEmpty{0};
 
 // AIV0: FP4 0–3, full-tile NZ 0–1
@@ -909,13 +916,13 @@ __aicore__ inline void quantize_half(__gm__ uint8_t* buffer, uint32_t task_idx, 
                                      float activation_clamp, PipelineTimer<kTimer>& timer) {
 #else
 // AIV0: FP4 weights -> FP8 NZ -> L1B
-template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, bool kInterleaveNZ, typename rmsnorm_type, bool kTimer>
+template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, bool kInterleaveNZ, bool kPrefill = false, typename rmsnorm_type, bool kTimer>
 __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsnorm_type* output,
                                             uint32_t num_tokens, uint32_t rank_idx, uint64_t active_bank,
                                             CombineReduceState<kWorkspace>& reduce,
                                             uint32_t num_routed_m_blocks, uint32_t phase0_blocks,
                                             const layout::Weights& weights, uint32_t core_idx, __gm__ rmsnorm_type* rms_weight,
-                                            float rms_eps, PipelineTimer<kTimer>& timer) {
+                                            float rms_eps, PipelineTimer<kTimer>& timer, bool primed) {
 #endif
     constexpr auto& kConfig = kWorkspace.config;
 #if DEEP_GEMM_NATIVE_A4
@@ -1026,7 +1033,9 @@ __aicore__ inline void aiv0_linear1_epilogue(__gm__ uint8_t* buffer, uint32_t nu
     };
 #else
     constexpr uint32_t FRAC_K = get_frac_k<uint8_t>();
-    constexpr l1_ptr<float8_e4m3_t, Major::K> l1b(BLOCK_N, BLOCK_K, kNumL1AStages * L0ASizeBytes);
+    using Plan = WeightPlan<kWorkspace, kLowLatency, kInterleaveNZ>;
+    constexpr uint32_t kNumL1BStages = Plan::stages;
+    constexpr l1_ptr<float8_e4m3_t, Major::K> l1b(BLOCK_N, BLOCK_K, Plan::stages * Plan::rows * BLOCK_K);
 
     // Weight staging; final reduction reuses UB after MTE3 drains
     constexpr ub_ptr<uint8_t> ub_fp4(1, L0BSizeBytes / 2);
@@ -1052,6 +1061,58 @@ __aicore__ inline void aiv0_linear1_epilogue(__gm__ uint8_t* buffer, uint32_t nu
     sched::ExpertCursor<kWorkspace, kLowLatency> expert_cursors[2]{{.rank_idx = rank_idx}, {.rank_idx = rank_idx}};
     uint32_t fp4_stage_idx = 0, nz_stage_idx = 0;
     uint32_t l1b_stage_idx = 0;
+    const auto stage_weight = [&](const __gm__ uint8_t* weight_data, asc_load_l2_cache_mode weight_l2_hint,
+                                  uint32_t k_idx, uint32_t valid_k) __aicore__ {
+        // Load packed FP4
+        wait<PIPE_V, PIPE_MTE2>(kFP4Empty, fp4_stage_idx);
+        copy_gm_to_ub(ub_fp4[fp4_stage_idx],
+                      const_cast<__gm__ uint8_t*>(weight_data + static_cast<uint64_t>(k_idx) * BLOCK_N / 2),
+                      valid_k * BLOCK_N / 2, weight_l2_hint);
+        notify<PIPE_MTE2, PIPE_V>(kFP4Full, fp4_stage_idx);
+
+        // Expand FP4 to FP8 NZ at 1/64 scale; weight SFs compensate
+        wait<PIPE_MTE2, PIPE_V>(kFP4Full, fp4_stage_idx);
+        wait<PIPE_MTE3, PIPE_V>(kNZEmpty, nz_stage_idx);
+        const auto nz_ptr = ub_nz.ptr() + nz_stage_idx * kNZSlotStride;
+        vf_cast_fp4_to_fp8_scaled<BLOCK_N * BLOCK_K, kNZVectorStride, Plan::compact ? 4 : 8>(ub_fp4[fp4_stage_idx].ptr(), nz_ptr);
+        notify<PIPE_V, PIPE_MTE2>(kFP4Empty, fp4_stage_idx);
+        notify<PIPE_V, PIPE_MTE3>(kNZFull, nz_stage_idx);
+
+        // Publish L1B to AIC
+        wait<PIPE_V, PIPE_MTE3>(kNZFull, nz_stage_idx);
+        if constexpr (!kPrefill)
+            wait_intra_block<PIPE_MTE3, 0>(kL1BEmpty, l1b_stage_idx);
+        const auto l1b_ptr = l1b[l1b_stage_idx].template ptr<uint8_t>();
+        if constexpr (not kInterleaveNZ) {
+            asc_copy_ub2l1(l1b_ptr, nz_ptr, BLOCK_K / FRAC_K, BLOCK_N, 0, 0);
+        } else {
+            constexpr uint32_t kStripeBlocks = kNZStripeBytes / kDataBlockBytes;
+            asc_copy_ub2l1(l1b_ptr, nz_ptr, L0BSizeBytes / kNZStripeBytes, kStripeBlocks,
+                           (kNumNZStages - 1) * kStripeBlocks, 0);
+        }
+        if constexpr (!kPrefill)
+            notify_intra_block<PIPE_MTE3, 0>(kL1BFull, l1b_stage_idx);
+        notify<PIPE_MTE3, PIPE_V>(kNZEmpty, nz_stage_idx);
+        fp4_stage_idx = (fp4_stage_idx + 1) % kNumFP4Stages;
+        nz_stage_idx = (nz_stage_idx + 1) % kNumNZStages;
+        l1b_stage_idx = (l1b_stage_idx + 1) % kNumL1BStages;
+    };
+
+    // Lanes without a shared GMM1 tile own an idle L1B ring until metadata
+    // arrives. Predict only expert zero, then validate the physical tile.
+    const uint32_t first_n = core_idx / kNumAICoresPerDomain * Plan::shared_n
+                           + core_idx % kNumAICoresPerDomain - Plan::shared_n;
+    if constexpr (kPrefill) {
+        static_assert(Plan::compact);
+        const auto src = weights.l1.data + first_n * BLOCK_N * (kConfig.hidden / 2);
+        for (uint32_t k = 0; k < kNumL1BStages * BLOCK_K; k += BLOCK_K)
+            stage_weight(src, asc_load_l2_cache_mode::NOTALLOC_KEEP, k, BLOCK_K);
+        // Drain before returning UB to the normal pipeline, even on a miss.
+        wait<PIPE_V, PIPE_MTE2, kNumFP4Stages>(kFP4Empty);
+        wait<PIPE_MTE3, PIPE_V, kNumNZStages>(kNZEmpty);
+        asc_sync_pipe(PIPE_ALL);
+        return;
+    }
 #endif
 
     while (true) {
@@ -1104,43 +1165,24 @@ __aicore__ inline void aiv0_linear1_epilogue(__gm__ uint8_t* buffer, uint32_t nu
         uint32_t prologue_trace = 0;
         if constexpr (kLowLatency)
             prologue_trace = timer.begin(prologue_event);
-        for (uint32_t k_idx = 0; k_idx < num_k; k_idx += BLOCK_K) {
+        uint32_t start_k = 0;
+        if constexpr (Plan::compact) {
+            if (primed && is_linear1 && weight_block_idx == first_n) {
+                // The regular handoff follows metadata. No speculative credit
+                // is visible to AIC, and a miss overwrites the ring normally.
+                wait_intra_block<PIPE_MTE3, 0, kNumL1BStages>(kL1BEmpty);
+                notify_intra_block<PIPE_MTE3, 0, kNumL1BStages>(kL1BFull);
+                start_k = kNumL1BStages * BLOCK_K;
+            }
+            primed = false;
+        }
+        for (uint32_t k_idx = start_k; k_idx < num_k; k_idx += BLOCK_K) {
             if constexpr (not kLowLatency)
                 prologue_trace = timer.begin(prologue_event);
             // valid_k remains a multiple of MAD_K, including the final K block
             const uint32_t valid_k = min(BLOCK_K, num_k - k_idx);
 
-            // Load packed FP4
-            wait<PIPE_V, PIPE_MTE2>(kFP4Empty, fp4_stage_idx);
-            copy_gm_to_ub(ub_fp4[fp4_stage_idx],
-                          const_cast<__gm__ uint8_t*>(weight_data + static_cast<uint64_t>(k_idx) * BLOCK_N / 2),
-                          valid_k * BLOCK_N / 2, weight_l2_hint);
-            notify<PIPE_MTE2, PIPE_V>(kFP4Full, fp4_stage_idx);
-
-            // Expand FP4 to FP8 NZ at 1/64 scale; weight SFs compensate
-            wait<PIPE_MTE2, PIPE_V>(kFP4Full, fp4_stage_idx);
-            wait<PIPE_MTE3, PIPE_V>(kNZEmpty, nz_stage_idx);
-            const auto nz_ptr = ub_nz.ptr() + nz_stage_idx * kNZSlotStride;
-            vf_cast_fp4_to_fp8_scaled<BLOCK_N * BLOCK_K, kNZVectorStride>(ub_fp4[fp4_stage_idx].ptr(), nz_ptr);
-            notify<PIPE_V, PIPE_MTE2>(kFP4Empty, fp4_stage_idx);
-            notify<PIPE_V, PIPE_MTE3>(kNZFull, nz_stage_idx);
-
-            // Publish L1B to AIC
-            wait<PIPE_V, PIPE_MTE3>(kNZFull, nz_stage_idx);
-            wait_intra_block<PIPE_MTE3, 0>(kL1BEmpty, l1b_stage_idx);
-            const auto l1b_ptr = l1b[l1b_stage_idx].template ptr<uint8_t>();
-            if constexpr (not kInterleaveNZ) {
-                asc_copy_ub2l1(l1b_ptr, nz_ptr, BLOCK_K / FRAC_K, BLOCK_N, 0, 0);
-            } else {
-                constexpr uint32_t kStripeBlocks = kNZStripeBytes / kDataBlockBytes;
-                asc_copy_ub2l1(l1b_ptr, nz_ptr, L0BSizeBytes / kNZStripeBytes, kStripeBlocks,
-                               (kNumNZStages - 1) * kStripeBlocks, 0);
-            }
-            notify_intra_block<PIPE_MTE3, 0>(kL1BFull, l1b_stage_idx);
-            notify<PIPE_MTE3, PIPE_V>(kNZEmpty, nz_stage_idx);
-            fp4_stage_idx = (fp4_stage_idx + 1) % kNumFP4Stages;
-            nz_stage_idx = (nz_stage_idx + 1) % kNumNZStages;
-            l1b_stage_idx = (l1b_stage_idx + 1) % kNumL1BStages;
+            stage_weight(weight_data, weight_l2_hint, k_idx, valid_k);
             if constexpr (not kLowLatency) {
                 timer.finish(prologue_event, prologue_trace);
                 advance_combine_reduce<kWorkspace, false, kRMSNorm>(buffer, output, num_tokens, active_bank, reduce, ub_reduce_inputs, rms_eps, timer, rms_weight, 1);
@@ -1156,15 +1198,19 @@ __aicore__ inline void aiv0_linear1_epilogue(__gm__ uint8_t* buffer, uint32_t nu
 }
 
 // AIC: shared and routed GEMMs
-template <const auto& kWorkspace, bool kLowLatency, bool kTimer>
+template <const auto& kWorkspace, bool kLowLatency, bool kInterleaveNZ, bool kTimer>
 __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_idx,
                                          const layout::Weights& weights, uint32_t core_idx, PipelineTimer<kTimer>& timer) {
     constexpr auto& kConfig = kWorkspace.config;
     constexpr bool kSentinel = kLowLatency and kUseSentinelCombine;
     constexpr bool kHasSharedExperts = kConfig.num_shared_experts > 0;
-    constexpr l1_ptr<float8_e4m3_t, Major::K> l1a(BLOCK_M, BLOCK_K, 0);
+    using Plan = WeightPlan<kWorkspace, kLowLatency, kInterleaveNZ>;
+    constexpr uint32_t kNumL1AStages = Plan::stages, kNumL1BStages = Plan::stages, kNumSFStages = Plan::sf_stages;
+    constexpr PipeEvent<PIPE_MTE2, PIPE_MTE1> kL1AFull{0}, kSFFull{kNumL1AStages};
+    constexpr PipeEvent<PIPE_MTE1, PIPE_MTE2> kL1AEmpty{0}, kSFEmpty{kNumL1AStages};
+    constexpr l1_ptr<float8_e4m3_t, Major::K> l1a(Plan::rows, BLOCK_K, 0);
     constexpr l1_ptr<float8_e4m3_t, Major::K> l1b(BLOCK_N, BLOCK_K, l1a.offset(kNumL1AStages));
-    constexpr uint32_t kNumSFPairsPerChunk = (L1SizeBytes - l1b.offset(kNumL1BStages)) / (kNumSFStages * (BLOCK_M + BLOCK_N) * sizeof(int16_t));
+    constexpr uint32_t kNumSFPairsPerChunk = Plan::sf_pairs;
     constexpr l1_ptr<int16_t> l1_sfa(BLOCK_M, kNumSFPairsPerChunk, l1b.offset(kNumL1BStages));
     constexpr l1_ptr<int16_t> l1_sfb(BLOCK_N, kNumSFPairsPerChunk, l1_sfa.offset(kNumSFStages));
     // FIX destination in AIV1 UB, matching aiv1_epilogue_comm
@@ -1281,6 +1327,9 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
             constexpr l0a_ptr<float8_e4m3_t> l0a(MAD_M, MAD_K);
             constexpr l0b_ptr<float8_e4m3_t> l0b(MAD_N, MAD_K);
 #endif
+            // A skewed expert may exceed 64 rows even in a single token wave.
+            // Borrow the whole A ring for one K step without changing B's order.
+            const bool full_a = Plan::compact && valid_m > Plan::rows;
             constexpr l0c_ptr<float> l0c(MAD_M, MAD_N);
             for (uint32_t k_idx = 0; k_idx < num_k; k_idx += BLOCK_K) {
                 // valid_k remains a multiple of MAD_K, including the final K block
@@ -1297,7 +1346,10 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
                 // Load shared FP8 weights
                 if (is_shared) {
 #endif
-                    wait<PIPE_MTE1, PIPE_MTE2>(kL1AEmpty, l1_stage_idx);
+                    if (full_a)
+                        wait<PIPE_MTE1, PIPE_MTE2, kNumL1AStages>(kL1AEmpty);
+                    else
+                        wait<PIPE_MTE1, PIPE_MTE2>(kL1AEmpty, l1_stage_idx);
                     const uint64_t weight_offset = weight_block_idx * BLOCK_N * num_k;
                     asc_set_gm2l1_loop_size(1, 1);
                     asc_copy_gm2l1_align(l1b[l1_stage_idx].template ptr<uint8_t>(),
@@ -1343,9 +1395,15 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
                 copy_gm_to_l1(a,
                               gm_ptr<Operand, Major::K>(input_stride, reinterpret_cast<uintptr_t>(input + k_idx / pack)),
 #else
-                if (not is_shared)
-                    wait<PIPE_MTE1, PIPE_MTE2>(kL1AEmpty, l1_stage_idx);
-                copy_gm_to_l1(l1a[l1_stage_idx],
+                if (not is_shared) {
+                    if (full_a)
+                        wait<PIPE_MTE1, PIPE_MTE2, kNumL1AStages>(kL1AEmpty);
+                    else
+                        wait<PIPE_MTE1, PIPE_MTE2>(kL1AEmpty, l1_stage_idx);
+                }
+                const l1_ptr<float8_e4m3_t, Major::K> a_tile(full_a ? BLOCK_M : Plan::rows, BLOCK_K,
+                                                            full_a ? 0 : l1a[l1_stage_idx].addr);
+                copy_gm_to_l1(a_tile,
                               gm_ptr<float8_e4m3_t, Major::K>(num_k, reinterpret_cast<uintptr_t>(input + k_idx)),
 #endif
                               valid_m, valid_k, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
@@ -1393,7 +1451,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
 #if DEEP_GEMM_NATIVE_A4
                     copy_l1_to_l0a(l0a_mad, a, 0, k_mad_idx);
 #else
-                    copy_l1_to_l0a(l0a_mad, l1a[l1_stage_idx], 0, k_mad_idx);
+                    copy_l1_to_l0a(l0a_mad, a_tile, 0, k_mad_idx);
 #endif
                     if (sf_pair_idx % kNumSFPairsPerChunk == 0 and k_mad_idx == 0)
                         wait<PIPE_MTE2, PIPE_MTE1>(kSFFull, sf_stage_idx);
@@ -1481,7 +1539,10 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
                 if (not is_shared)
                     notify_intra_block<PIPE_MTE1, 0>(kL1BEmpty, l1_stage_idx);
 #endif
-                notify<PIPE_MTE1, PIPE_MTE2>(kL1AEmpty, l1_stage_idx);
+                if (full_a)
+                    notify<PIPE_MTE1, PIPE_MTE2, kNumL1AStages>(kL1AEmpty);
+                else
+                    notify<PIPE_MTE1, PIPE_MTE2>(kL1AEmpty, l1_stage_idx);
                 l1_stage_idx = (l1_stage_idx + 1) % kNumL1AStages;
                 if ((sf_pair_idx + BLOCK_K / MX_SF_DIVISOR) % kNumSFPairsPerChunk == 0 or k_idx + valid_k == num_k) {
                     notify<PIPE_MTE1, PIPE_MTE2>(kSFEmpty, sf_stage_idx);
@@ -2569,7 +2630,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
     if ASCEND_IS_AIC {
         PipelineTimer<kTimer> timer(timer_data, 3 * core_idx);
         timer.start(KERNEL_TIMING_IDX);
-        aic_gemm_pipeline<kWorkspace, kLowLatency>(buffer, num_tokens, rank_idx, weights, core_idx, timer);
+        aic_gemm_pipeline<kWorkspace, kLowLatency, kInterleaveNZ>(buffer, num_tokens, rank_idx, weights, core_idx, timer);
         timer.end(KERNEL_TIMING_IDX);
         timer.flush();
         return;
@@ -2581,9 +2642,11 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
     PipelineTimer<kTimer> timer(timer_data, 3 * core_idx + 1 + subblock_idx);
     timer.start(KERNEL_TIMING_IDX);
 
+    using Plan = WeightPlan<kWorkspace, kLowLatency, kInterleaveNZ>;
+    const bool prime = Plan::compact && num_tokens && core_idx % kNumAICoresPerDomain >= Plan::shared_n;
     // Launch metadata before initializing the later reduction state.
     alignas(32) __ubuf__ int64_t ub_offsets[kNumRanks];
-    if (subblock_idx == 0) {
+    if (subblock_idx == 0 && !prime) {
         timer.start(AIV_METADATA);
         copy_gm_to_ub(reinterpret_cast<__ubuf__ uint8_t*>(ub_offsets), reinterpret_cast<__gm__ uint8_t*>(sym_buffer.offsets), 1, sizeof(ub_offsets), sizeof(ub_offsets));
         notify<PIPE_MTE2, PIPE_V>(kOffsetsFull);
@@ -2613,8 +2676,29 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
     // AIV0: metadata and routed weights
 #endif
     if (subblock_idx == 0) {
-        notify<PIPE_V, PIPE_S>(kMetadataDone);
-        wait<PIPE_V, PIPE_S>(kMetadataDone);
+#if !DEEP_GEMM_NATIVE_A4
+        if (prime) {
+            // Only non-senders and non-prefix owners take this path. Their
+            // original metadata VF performed just the final count wait.
+            if constexpr (Plan::compact) {
+                const auto t = timer.begin(AIV_GMM1_PROLOGUE_ISSUE);
+                aiv0_weight_pipeline<kWorkspace, kLowLatency, kRMSNorm, kInterleaveNZ, true>(
+                    buffer, output, num_tokens, rank_idx, active_bank, reduce, 0, 0, weights,
+                    core_idx, rms_weight, rms_eps, timer, false);
+                timer.finish(AIV_GMM1_PROLOGUE_ISSUE, t);
+                timer.start(AIV_METADATA);
+                comm::wait_until([&]() __aicore__ {
+                    constexpr uint32_t arrivals = (kConfig.num_experts / kConfig.num_ranks) * layout::kCountArrivalBit;
+                    return (asc_load_dev(routed_m_block_count_ptr) & ~layout::kCountValueMask) == arrivals;
+                }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
+                asc_sync_data_barrier(DSB_DDR);
+            }
+        } else
+#endif
+        {
+            notify<PIPE_V, PIPE_S>(kMetadataDone);
+            wait<PIPE_V, PIPE_S>(kMetadataDone);
+        }
         if constexpr (kConfig.pod_union_fixed_m) {
             const auto ready = kWorkspace.pod_v4_schedule_ready.get_ptr(buffer);
             if (core_idx == 0) {
@@ -2650,7 +2734,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
         if constexpr (kConfig.pod_union_phases)
             phase0_blocks = asc_load_dev(kWorkspace.pod_phase0_blocks.get_ptr(buffer));
         aiv0_weight_pipeline<kWorkspace, kLowLatency, kRMSNorm, kInterleaveNZ>(
-            buffer, output, num_tokens, rank_idx, active_bank, reduce, num_routed_m_blocks, phase0_blocks, weights, core_idx, rms_weight, rms_eps, timer);
+            buffer, output, num_tokens, rank_idx, active_bank, reduce, num_routed_m_blocks, phase0_blocks, weights, core_idx, rms_weight, rms_eps, timer, prime);
 #endif
         if constexpr (kLowLatency and not kSentinel) {
             if constexpr (not kRMSNorm)
